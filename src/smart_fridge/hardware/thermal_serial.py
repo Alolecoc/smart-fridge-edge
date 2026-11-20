@@ -157,6 +157,12 @@ class SerialThermalNode:
         with self.lock:
             return {camera: dict(frame) for camera, frame in self._latest_frames.items()}
 
+    def latest_frame(self, camera: str = "thermal-1") -> dict[str, Any] | None:
+        """Return the latest frame for one camera (legacy live-view API)."""
+        with self.lock:
+            frame = self._latest_frames.get(camera)
+            return dict(frame) if frame is not None else None
+
     def close(self) -> None:
         self._close_capture()
         self.stop_reader.set()

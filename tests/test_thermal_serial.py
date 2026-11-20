@@ -78,6 +78,8 @@ def test_serial_node_saves_frames_and_summary(
         assert document["frames_received_by_camera"] == {"thermal-1": 1, "thermal-2": 1}
         frames = [json.loads(line) for line in (tmp_path / "frames.jsonl").read_text().splitlines()]
         assert {frame["camera"] for frame in frames} == {"thermal-1", "thermal-2"}
+        assert node.latest_frame("thermal-1") == frames[0]
+        assert node.latest_frame("thermal-2") == frames[1]
         assert node.status()["state"] == "idle"
         assert node.available_camera_ids() == ("thermal-1", "thermal-2")
     finally:

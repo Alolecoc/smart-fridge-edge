@@ -31,6 +31,7 @@ Hardware checks
   check cameras                  Record and verify both cameras
   check thermal                  Query the ESP thermal node over USB serial
   capture-image PATH [camera]    Acquisition RGB photo plus thermal JSON
+  thermal-live                   Show a live blue-to-red thermal view on port 9001
 
 Review tool
   review                         Explain the tool, show URLs and status
@@ -120,6 +121,15 @@ case "${1:-}" in
         fi
         exec "$edge/.venv/bin/python" "$edge/run.py" --config "$edge/config/pi.toml" \
             --data-acquisition --capture-image "$2"
+        ;;
+    thermal-live)
+        [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+        if /usr/bin/systemctl is-active --quiet smart-fridge.service; then
+            echo "run 'smartfridge stop' before opening the thermal serial port" >&2
+            exit 1
+        fi
+        exec "$edge/.venv/bin/python" "$edge/run.py" --config "$edge/config/pi.toml" \
+            --thermal-live --host 0.0.0.0 --port 9001
         ;;
     door-check)
         [ "$#" -le 2 ] || { usage >&2; exit 2; }
