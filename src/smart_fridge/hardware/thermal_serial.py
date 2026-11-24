@@ -41,6 +41,26 @@ def discover_port(configured: str) -> str:
     return str(candidates[0].device)
 
 
+def mirror_frame(message: dict[str, Any]) -> dict[str, Any]:
+    """The sensor is mounted mirrored: flip each frame once, as it arrives.
+
+    Viewers turn the 32x24 frame 90 degrees counter-clockwise, so their left and
+    right are the sensor rows. Reversing the rows fixes every consumer at once.
+    """
+    width, height = int(message.get("width", 32)), int(message.get("height", 24))
+    raw = message.get("raw_u16")
+    if isinstance(raw, list) and len(raw) == width * height:
+        message["raw_u16"] = [
+            value
+            for row in reversed(range(height))
+            for value in raw[row * width : (row + 1) * width]
+        ]
+    centroid_y = message.get("centroid_y")
+    if isinstance(centroid_y, (int, float)) and centroid_y >= 0:
+        message["centroid_y"] = height - 1 - centroid_y
+    return message
+
+
 class SerialThermalNode:
     """Control one ESP node and persist its newline-delimited frame stream."""
 
@@ -165,7 +185,7 @@ class SerialThermalNode:
             if not isinstance(message, dict):
                 continue
             if message.get("type") == "frame":
-                self._write_frame(message)
+                self._write_frame(mirror_frame(message))
             else:
                 self.responses.put(message)
 
