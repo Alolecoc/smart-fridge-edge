@@ -401,8 +401,10 @@ def capture_thermal_frame(config: AppConfig, destination: Path) -> Path:
             capture_directory = Path(directory)
             node.start(event_id, capture_directory)
             try:
+                # The MLX90640 updates its two chessboard subpages alternately; the
+                # first two frames after start mix stale and new halves.
                 deadline = time.monotonic() + 5.0
-                while node.frame_count < 1 and time.monotonic() < deadline:
+                while node.frame_count < 3 and time.monotonic() < deadline:
                     time.sleep(0.05)
             finally:
                 try:
