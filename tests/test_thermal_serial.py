@@ -28,18 +28,24 @@ class FakeSerial:
             response["event_id"] = request["event_id"]
         if request["command"] == "start":
             self.lines.put((PROTOCOL_PREFIX + json.dumps(response) + "\n").encode())
-            frame = {
-                "v": 1,
-                "type": "frame",
-                "event_id": request["event_id"],
-                "seq": 0,
-            }
-            self.lines.put((PROTOCOL_PREFIX + json.dumps(frame) + "\n").encode())
+            for camera in ("thermal-1", "thermal-2"):
+                frame = {
+                    "v": 1,
+                    "type": "frame",
+                    "event_id": request["event_id"],
+                    "camera": camera,
+                    "seq": 0,
+                }
+                self.lines.put((PROTOCOL_PREFIX + json.dumps(frame) + "\n").encode())
             return len(encoded)
         if request["command"] == "stop":
-            response.update({"frames": 1, "dropped": 0})
+            response.update({"frames": 2, "dropped": 0})
         if request["command"] == "status":
             response["state"] = "idle"
+            response["cameras"] = [
+                {"id": "thermal-1", "available": True},
+                {"id": "thermal-2", "available": True},
+            ]
         self.lines.put((PROTOCOL_PREFIX + json.dumps(response) + "\n").encode())
         return len(encoded)
 
@@ -67,10 +73,15 @@ def test_serial_node_saves_frames_and_summary(
     try:
         node.start("event-1", tmp_path)
         summary = node.stop("event-1")
-        assert json.loads(summary.read_text())["frames_received"] == 1
-        frame = json.loads((tmp_path / "frames.jsonl").read_text())
-        assert frame["event_id"] == "event-1" and frame["seq"] == 0
+        document = json.loads(summary.read_text())
+        assert document["frames_received"] == 2
+        assert document["frames_received_by_camera"] == {"thermal-1": 1, "thermal-2": 1}
+        frames = [json.loads(line) for line in (tmp_path / "frames.jsonl").read_text().splitlines()]
+        assert {frame["camera"] for frame in frames} == {"thermal-1", "thermal-2"}
+        assert node.latest_frame("thermal-1") == frames[0]
+        assert node.latest_frame("thermal-2") == frames[1]
         assert node.status()["state"] == "idle"
+        assert node.available_camera_ids() == ("thermal-1", "thermal-2")
     finally:
         node.close()
     assert fake.closed

@@ -3,11 +3,15 @@ import json
 import logging
 import queue
 import signal
+import sys
+import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 from smart_fridge.config import AppConfig, load_config
 from smart_fridge.events import EventProcessor
@@ -59,7 +63,13 @@ def main() -> None:
         "--check-thermal", action="store_true", help="Connect to the ESP and print its status."
     )
     action.add_argument(
+        "--thermal-live", action="store_true", help="Show live thermal frames in a browser."
+    )
+    action.add_argument(
         "--analyse-motion", type=Path, help="Print motion levels and segments of a clip."
+    )
+    action.add_argument(
+        "--capture-image", type=Path, help="Acquisition: save one still photo from --camera."
     )
     action.add_argument(
         "--event-status", nargs="?", const="latest", help="Show latest or specified capture state."
@@ -74,6 +84,8 @@ def main() -> None:
     parser.add_argument("--camera", help="Camera name for --submit (fridge or door).")
     parser.add_argument("--pin", type=int, help="BCM GPIO pin for --check-door.")
     parser.add_argument("--seconds", type=float, default=60.0, help="Duration of --check-door.")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind address for --thermal-live.")
+    parser.add_argument("--port", type=int, default=9001, help="Port for --thermal-live.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--data-aquisition", "--data-acquisition", dest="acquisition", action="store_true"
@@ -106,8 +118,18 @@ def main() -> None:
     if arguments.check_thermal:
         check_thermal(config)
         return
+    if arguments.thermal_live:
+        from smart_fridge.thermal_live import run_thermal_live
+
+        run_thermal_live(config.thermal, arguments.host, arguments.port)
+        return
     if arguments.analyse_motion:
         analyse_motion(config, arguments.analyse_motion)
+        return
+    if arguments.capture_image:
+        if config.ml.mode != "acquisition":
+            parser.error("--capture-image needs --data-acquisition")
+        capture_image(config, arguments.capture_image, arguments.camera)
         return
 
     service = MLService(config.ml)
@@ -201,8 +223,11 @@ def run_live(
             raise SystemExit("--run needs real hardware: set simulated_hardware = false")
         hardware = make_hardware(config)
     raw_door, recorders = hardware
+    # Acquisition is an intentional manual still-image mode. It does not consume
+    # the thermal serial port or react to the door switch in the background.
+    acquisition = config.ml.mode == "acquisition"
     try:
-        thermal = make_thermal(config)
+        thermal = None if acquisition else make_thermal(config)
     except Exception:
         thermal = None
         logger.exception("thermal node unavailable; RGB-only operation continues")
@@ -235,14 +260,15 @@ def run_live(
         stop = threading.Event()
         signal.signal(signal.SIGTERM, lambda *_: stop.set() if stop else None)
     logger.info(
-        "live in %s mode with cameras %s; waiting for the door",
+        "live in %s mode with cameras %s; %s",
         config.ml.mode,
         ", ".join(recorder.name for recorder in recorders),
+        "door recording is off" if acquisition else "waiting for the door",
     )
     try:
         while not stop.is_set():
             try:
-                result = system.poll()
+                result = None if acquisition else system.poll()
                 if result is not None:
                     events.put(result)
             except Exception:
@@ -348,6 +374,91 @@ def check_thermal(config: AppConfig) -> None:
         print(json.dumps(thermal.status(), indent=2))
     finally:
         thermal.close()
+
+
+def capture_image(config: AppConfig, destination: Path, camera_name: str | None) -> None:
+    """Take one RGB photo and synchronized frames from every thermal camera."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    cameras = {camera.name: camera for camera in config.cameras}
+    camera = cameras.get(camera_name or config.cameras[0].name)
+    if camera is None:
+        raise SystemExit(f"--camera must be one of {list(cameras)}")
+    from smart_fridge.hardware.raspberry_pi import capture_still
+
+    captured_at = datetime.now(UTC)
+    event_id = f"acquisition-{captured_at:%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        thermal = (
+            executor.submit(capture_thermal_frames, config, destination, event_id)
+            if config.thermal.enabled
+            else None
+        )
+        print(capture_still(camera, destination))
+        thermal_paths: list[Path] = []
+        if thermal is not None:
+            try:
+                thermal_paths = thermal.result()
+                for path in thermal_paths:
+                    print(path)
+            except Exception as error:
+                print(f"thermal: {error}", file=sys.stderr)
+    metadata = {
+        "event_id": event_id,
+        "mode": "acquisition",
+        "captured_at": captured_at.isoformat(),
+        "rgb_camera": camera.name,
+        "rgb_file": destination.name,
+        "thermal_cameras": [
+            path.stem.removeprefix(destination.stem + ".") for path in thermal_paths
+        ],
+        "thermal_files": [path.name for path in thermal_paths],
+    }
+    metadata_path = destination.with_suffix(".metadata.json")
+    metadata_path.write_text(
+        json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    print(metadata_path)
+
+
+def capture_thermal_frames(config: AppConfig, destination: Path, event_id: str) -> list[Path]:
+    """Save a stable frame from each available camera in one short capture."""
+    from smart_fridge.hardware.thermal_serial import SerialThermalNode
+
+    node = SerialThermalNode(config.thermal)
+    frames: dict[str, dict[str, object]] = {}
+    try:
+        node.status()
+        expected = node.available_camera_ids()
+        if not expected:
+            raise RuntimeError("ESP reports no available thermal cameras")
+        with tempfile.TemporaryDirectory(prefix="smart-fridge-photo-") as directory:
+            capture_directory = Path(directory)
+            node.start(event_id, capture_directory)
+            try:
+                # The MLX90640 updates its two chessboard subpages alternately; the
+                # first two frames after start mix stale and new halves.
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    counts = node.frame_counts()
+                    if all(counts.get(camera, 0) >= 3 for camera in expected):
+                        break
+                    time.sleep(0.05)
+            finally:
+                try:
+                    node.stop(event_id)
+                except Exception:
+                    logging.getLogger(__name__).exception("thermal stop failed after photo")
+            frames = node.latest_frames()
+    finally:
+        node.close()
+    if not frames:
+        raise RuntimeError("no thermal frames within 5 s")
+    paths: list[Path] = []
+    for camera, frame in sorted(frames.items()):
+        path = destination.with_suffix(f".{camera}.json")
+        path.write_text(json.dumps(frame, separators=(",", ":")) + "\n", encoding="utf-8")
+        paths.append(path)
+    return paths
 
 
 def analyse_motion(config: AppConfig, clip: Path) -> None:
