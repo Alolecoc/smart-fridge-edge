@@ -1,3 +1,4 @@
+import json
 import subprocess
 import threading
 import time
@@ -68,14 +69,26 @@ def test_capture_image_keeps_requested_paths(monkeypatch, tmp_path: Path) -> Non
         path.write_bytes(b"rgb")
         return path
 
-    def fake_thermal(_config, path: Path) -> Path:
-        captured.append(path)
-        path.write_text("{}\n", encoding="utf-8")
-        return path
+    def fake_thermal(_config, path: Path, event_id: str) -> list[Path]:
+        outputs = [
+            path.with_suffix(".thermal-1.json"),
+            path.with_suffix(".thermal-2.json"),
+        ]
+        for output in outputs:
+            captured.append(output)
+            output.write_text(json.dumps({"event_id": event_id}) + "\n", encoding="utf-8")
+        return outputs
 
     monkeypatch.setattr("smart_fridge.hardware.raspberry_pi.capture_still", fake_rgb)
-    monkeypatch.setattr("smart_fridge.main.capture_thermal_frame", fake_thermal)
+    monkeypatch.setattr("smart_fridge.main.capture_thermal_frames", fake_thermal)
 
     capture_image(config, destination, "fridge")
 
-    assert set(captured) == {destination, destination.with_suffix(".thermal.json")}
+    assert set(captured) == {
+        destination,
+        destination.with_suffix(".thermal-1.json"),
+        destination.with_suffix(".thermal-2.json"),
+    }
+    metadata = json.loads(destination.with_suffix(".metadata.json").read_text())
+    assert metadata["event_id"].startswith("acquisition-")
+    assert metadata["thermal_cameras"] == ["thermal-1", "thermal-2"]
