@@ -7,7 +7,6 @@ import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -386,22 +385,18 @@ def capture_image(config: AppConfig, destination: Path, camera_name: str | None)
     from smart_fridge.hardware.raspberry_pi import capture_still
 
     captured_at = datetime.now(UTC)
-    event_id = f"acquisition-{captured_at:%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        thermal = (
-            executor.submit(capture_thermal_frames, config, destination, event_id)
-            if config.thermal.enabled
-            else None
-        )
-        print(capture_still(camera, destination))
-        thermal_paths: list[Path] = []
-        if thermal is not None:
-            try:
-                thermal_paths = thermal.result()
-                for path in thermal_paths:
-                    print(path)
-            except Exception as error:
-                print(f"thermal: {error}", file=sys.stderr)
+    # Keep the complete SF1 start command below the ESP USB console's 128-byte
+    # receive boundary. Acquisition is already recorded separately as `mode`.
+    event_id = f"{captured_at:%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"
+    thermal_paths: list[Path] = []
+    if config.thermal.enabled:
+        try:
+            thermal_paths = capture_thermal_frames(config, destination, event_id)
+            for path in thermal_paths:
+                print(path)
+        except Exception as error:
+            print(f"thermal: {error}", file=sys.stderr)
+    print(capture_still(camera, destination))
     metadata = {
         "event_id": event_id,
         "mode": "acquisition",
@@ -431,6 +426,10 @@ def capture_thermal_frames(config: AppConfig, destination: Path, event_id: str) 
         expected = node.available_camera_ids()
         if not expected:
             raise RuntimeError("ESP reports no available thermal cameras")
+        # Give the USB serial link one quiet interval after the status probe.
+        # Starting immediately can lose the start acknowledgement when the
+        # dual-camera node begins emitting its larger frame stream.
+        time.sleep(1.0)
         with tempfile.TemporaryDirectory(prefix="smart-fridge-photo-") as directory:
             capture_directory = Path(directory)
             node.start(event_id, capture_directory)

@@ -90,5 +90,6 @@ def test_capture_image_keeps_requested_paths(monkeypatch, tmp_path: Path) -> Non
         destination.with_suffix(".thermal-2.json"),
     }
     metadata = json.loads(destination.with_suffix(".metadata.json").read_text())
-    assert metadata["event_id"].startswith("acquisition-")
+    assert len(metadata["event_id"]) == 25
+    assert metadata["mode"] == "acquisition"
     assert metadata["thermal_cameras"] == ["thermal-1", "thermal-2"]
