@@ -8,7 +8,7 @@ from pathlib import Path
 from smart_fridge.config import CameraConfig, load_config
 from smart_fridge.hardware.raspberry_pi import capture_still
 from smart_fridge.hardware.simulated import SimulatedDoorSensor, SimulatedRecorder
-from smart_fridge.main import capture_image, run_live
+from smart_fridge.main import capture_burst_images, capture_image, run_live
 from smart_fridge.service import MLService
 
 
@@ -57,6 +57,25 @@ def test_capture_still_uses_configured_rpicam(monkeypatch, tmp_path: Path) -> No
     assert destination.read_bytes() == b"jpeg"
 
 
+def test_capture_still_immediate_skips_warmup(monkeypatch, tmp_path: Path) -> None:
+    destination = tmp_path / "photo.jpg"
+    commands = []
+    monkeypatch.setattr("shutil.which", lambda command: f"/usr/bin/{command}")
+
+    def fake_run(command, **_kwargs):
+        commands.append(command)
+        Path(command[-1]).write_bytes(b"jpeg")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    camera = CameraConfig(name="fridge", rotation=0)
+
+    capture_still(camera, destination, immediate=True)
+
+    assert "--immediate" in commands[0]
+    assert "-t" not in commands[0]
+
+
 def test_capture_image_keeps_requested_paths(monkeypatch, tmp_path: Path) -> None:
     root = Path(__file__).resolve().parents[1]
     config = load_config(root / "config/ml.toml")
@@ -90,5 +109,28 @@ def test_capture_image_keeps_requested_paths(monkeypatch, tmp_path: Path) -> Non
         destination.with_suffix(".thermal-2.json"),
     }
     metadata = json.loads(destination.with_suffix(".metadata.json").read_text())
-    assert metadata["event_id"].startswith("acquisition-")
+    assert len(metadata["event_id"]) == 25
+    assert metadata["mode"] == "acquisition"
     assert metadata["thermal_cameras"] == ["thermal-1", "thermal-2"]
+
+
+def test_capture_burst_writes_each_image_and_metadata(monkeypatch, tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[1]
+    config = load_config(root / "config/ml.toml")
+    config = replace(config, thermal=replace(config.thermal, enabled=False))
+
+    def fake_rgb(_camera, path: Path, *, immediate: bool = False) -> Path:
+        assert immediate
+        path.write_bytes(b"rgb")
+        return path
+
+    monkeypatch.setattr("smart_fridge.hardware.raspberry_pi.capture_still", fake_rgb)
+    destination = tmp_path / "burst"
+
+    capture_burst_images(config, destination, "fridge", 3, 0.0)
+
+    photos = sorted(destination.glob("photo-*.jpg"))
+    assert len(photos) == 3
+    metadata = [json.loads(path.with_suffix(".metadata.json").read_text()) for path in photos]
+    assert [document["burst_index"] for document in metadata] == [1, 2, 3]
+    assert len({document["burst_id"] for document in metadata}) == 1

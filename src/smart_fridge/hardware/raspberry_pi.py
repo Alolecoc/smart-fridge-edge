@@ -41,7 +41,7 @@ class GpioDoorSensor:
         self.device.close()
 
 
-def capture_still(config: CameraConfig, destination: Path) -> Path:
+def capture_still(config: CameraConfig, destination: Path, *, immediate: bool = False) -> Path:
     """Save one JPEG photo using the configured size and rotation."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     capture = (
@@ -58,8 +58,6 @@ def capture_still(config: CameraConfig, destination: Path) -> Path:
             executable,
             "--camera",
             str(config.index),
-            "-t",
-            "1000",
             "--width",
             str(config.width),
             "--height",
@@ -68,6 +66,7 @@ def capture_still(config: CameraConfig, destination: Path) -> Path:
             "-o",
             str(capture),
         ]
+        command[3:3] = ["--immediate"] if immediate else ["-t", "1000"]
         if config.rotation == 180:
             command[1:1] = ["--rotation", "180"]
     elif config.kind == "v4l2":

@@ -7,7 +7,6 @@ import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -72,6 +71,9 @@ def main() -> None:
         "--capture-image", type=Path, help="Acquisition: save one still photo from --camera."
     )
     action.add_argument(
+        "--capture-burst", type=Path, help="Acquisition: save a rapid series into a directory."
+    )
+    action.add_argument(
         "--event-status", nargs="?", const="latest", help="Show latest or specified capture state."
     )
     action.add_argument(
@@ -86,6 +88,8 @@ def main() -> None:
     parser.add_argument("--seconds", type=float, default=60.0, help="Duration of --check-door.")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address for --thermal-live.")
     parser.add_argument("--port", type=int, default=9001, help="Port for --thermal-live.")
+    parser.add_argument("--burst-count", type=int, default=60)
+    parser.add_argument("--burst-interval", type=float, default=1.0)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--data-aquisition", "--data-acquisition", dest="acquisition", action="store_true"
@@ -130,6 +134,21 @@ def main() -> None:
         if config.ml.mode != "acquisition":
             parser.error("--capture-image needs --data-acquisition")
         capture_image(config, arguments.capture_image, arguments.camera)
+        return
+    if arguments.capture_burst:
+        if config.ml.mode != "acquisition":
+            parser.error("--capture-burst needs --data-acquisition")
+        if arguments.burst_count < 1 or arguments.burst_count > 500:
+            parser.error("--burst-count must be between 1 and 500")
+        if arguments.burst_interval < 0.5:
+            parser.error("--burst-interval must be at least 0.5 seconds")
+        capture_burst_images(
+            config,
+            arguments.capture_burst,
+            arguments.camera,
+            arguments.burst_count,
+            arguments.burst_interval,
+        )
         return
 
     service = MLService(config.ml)
@@ -386,22 +405,18 @@ def capture_image(config: AppConfig, destination: Path, camera_name: str | None)
     from smart_fridge.hardware.raspberry_pi import capture_still
 
     captured_at = datetime.now(UTC)
-    event_id = f"acquisition-{captured_at:%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        thermal = (
-            executor.submit(capture_thermal_frames, config, destination, event_id)
-            if config.thermal.enabled
-            else None
-        )
-        print(capture_still(camera, destination))
-        thermal_paths: list[Path] = []
-        if thermal is not None:
-            try:
-                thermal_paths = thermal.result()
-                for path in thermal_paths:
-                    print(path)
-            except Exception as error:
-                print(f"thermal: {error}", file=sys.stderr)
+    # Keep the complete SF1 start command below the ESP USB console's 128-byte
+    # receive boundary. Acquisition is already recorded separately as `mode`.
+    event_id = f"{captured_at:%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"
+    thermal_paths: list[Path] = []
+    if config.thermal.enabled:
+        try:
+            thermal_paths = capture_thermal_frames(config, destination, event_id)
+            for path in thermal_paths:
+                print(path)
+        except Exception as error:
+            print(f"thermal: {error}", file=sys.stderr)
+    print(capture_still(camera, destination))
     metadata = {
         "event_id": event_id,
         "mode": "acquisition",
@@ -431,6 +446,10 @@ def capture_thermal_frames(config: AppConfig, destination: Path, event_id: str) 
         expected = node.available_camera_ids()
         if not expected:
             raise RuntimeError("ESP reports no available thermal cameras")
+        # Give the USB serial link one quiet interval after the status probe.
+        # Starting immediately can lose the start acknowledgement when the
+        # dual-camera node begins emitting its larger frame stream.
+        time.sleep(1.0)
         with tempfile.TemporaryDirectory(prefix="smart-fridge-photo-") as directory:
             capture_directory = Path(directory)
             node.start(event_id, capture_directory)
@@ -459,6 +478,91 @@ def capture_thermal_frames(config: AppConfig, destination: Path, event_id: str) 
         path.write_text(json.dumps(frame, separators=(",", ":")) + "\n", encoding="utf-8")
         paths.append(path)
     return paths
+
+
+def capture_burst_images(
+    config: AppConfig,
+    destination: Path,
+    camera_name: str | None,
+    count: int,
+    interval_seconds: float,
+) -> None:
+    """Keep thermal capture alive while taking a rapid sequence of RGB stills."""
+    from smart_fridge.hardware.raspberry_pi import capture_still
+    from smart_fridge.hardware.thermal_serial import SerialThermalNode
+
+    destination.mkdir(parents=True, exist_ok=True)
+    cameras = {camera.name: camera for camera in config.cameras}
+    camera = cameras.get(camera_name or config.cameras[0].name)
+    if camera is None:
+        raise SystemExit(f"--camera must be one of {list(cameras)}")
+
+    started_at = datetime.now(UTC)
+    burst_id = f"{started_at:%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"
+    node = SerialThermalNode(config.thermal) if config.thermal.enabled else None
+    thermal_directory: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        if node is not None:
+            node.status()
+            if not node.available_camera_ids():
+                raise RuntimeError("ESP reports no available thermal cameras")
+            time.sleep(1.0)
+            thermal_directory = tempfile.TemporaryDirectory(prefix="smart-fridge-burst-")
+            node.start(burst_id, Path(thermal_directory.name))
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                expected = node.available_camera_ids()
+                counts = node.frame_counts()
+                if expected and all(counts.get(name, 0) >= 3 for name in expected):
+                    break
+                time.sleep(0.05)
+
+        next_capture = time.monotonic()
+        for index in range(1, count + 1):
+            time.sleep(max(0.0, next_capture - time.monotonic()))
+            captured_at = datetime.now(UTC)
+            photo = destination / f"photo-{index:04d}.jpg"
+            capture_still(camera, photo, immediate=True)
+            event_id = f"{burst_id}-{index:04d}"
+            thermal_paths: list[Path] = []
+            if node is not None:
+                for thermal_camera, frame in sorted(node.latest_frames().items()):
+                    frame["event_id"] = event_id
+                    path = photo.with_suffix(f".{thermal_camera}.json")
+                    path.write_text(
+                        json.dumps(frame, separators=(",", ":")) + "\n",
+                        encoding="utf-8",
+                    )
+                    thermal_paths.append(path)
+            metadata = {
+                "event_id": event_id,
+                "burst_id": burst_id,
+                "burst_index": index,
+                "mode": "acquisition",
+                "captured_at": captured_at.isoformat(),
+                "rgb_camera": camera.name,
+                "rgb_file": photo.name,
+                "thermal_cameras": [
+                    path.stem.removeprefix(photo.stem + ".") for path in thermal_paths
+                ],
+                "thermal_files": [path.name for path in thermal_paths],
+            }
+            photo.with_suffix(".metadata.json").write_text(
+                json.dumps(metadata, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            print(f"BURST_IMAGE {photo}", flush=True)
+            next_capture += interval_seconds
+    finally:
+        if node is not None:
+            if node.active_event == burst_id:
+                try:
+                    node.stop(burst_id)
+                except Exception:
+                    logging.getLogger(__name__).exception("thermal stop failed after burst")
+            node.close()
+        if thermal_directory is not None:
+            thermal_directory.cleanup()
 
 
 def analyse_motion(config: AppConfig, clip: Path) -> None:

@@ -68,7 +68,23 @@ class SerialThermalNode:
         self.config = config
         self.port = discover_port(config.port)
         self.logger = logging.getLogger(__name__)
-        self.serial = serial.Serial(self.port, config.baudrate, timeout=0.2, write_timeout=1.0)
+        # CH343-based ESP32-P4 boards wire DTR/RTS to the automatic reset and
+        # boot circuitry.  Opening pyserial with its defaults can therefore
+        # reset the thermal node, or leave it waiting in the ROM downloader.
+        # Configure both modem-control lines while the port is still closed so
+        # opening it never asserts either reset signal.
+        self.serial = serial.Serial(
+            port=None,
+            baudrate=config.baudrate,
+            timeout=0.2,
+            write_timeout=1.0,
+            dsrdtr=False,
+            rtscts=False,
+        )
+        self.serial.dtr = False
+        self.serial.rts = False
+        self.serial.port = self.port
+        self.serial.open()
         self.responses: queue.Queue[dict[str, Any]] = queue.Queue()
         self.stop_reader = threading.Event()
         self.lock = threading.Lock()

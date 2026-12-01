@@ -9,9 +9,18 @@ from smart_fridge.hardware.thermal_serial import PROTOCOL_PREFIX, SerialThermalN
 
 
 class FakeSerial:
-    def __init__(self, *_args: object, **_kwargs: object) -> None:
+    def __init__(self, *_args: object, **kwargs: object) -> None:
         self.lines: queue.Queue[bytes] = queue.Queue()
         self.closed = False
+        self.is_open = False
+        self.port = kwargs.get("port")
+        self.dtr = True
+        self.rts = True
+        self.opened_with: tuple[bool, bool] | None = None
+
+    def open(self) -> None:
+        self.opened_with = (self.dtr, self.rts)
+        self.is_open = True
 
     def write(self, encoded: bytes) -> int:
         request = json.loads(encoded.decode().removeprefix(PROTOCOL_PREFIX))
@@ -85,3 +94,5 @@ def test_serial_node_saves_frames_and_summary(
     finally:
         node.close()
     assert fake.closed
+    assert fake.opened_with == (False, False)
+    assert fake.port == "COM-test"
